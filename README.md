@@ -5,6 +5,8 @@ only a selected vault folder, and only when you press **Sync now**; automatic
 sync is intentionally not included. It keeps Dropbox's change cursor and
 transfers only files that changed after the first sync.
 
+Requires Obsidian 1.13.0 or later.
+
 Licensed under the [MIT License](./LICENSE).
 
 ## V1 behavior
@@ -72,6 +74,6 @@ credentials are stored by Obsidian in this plugin's data file.
 ## Releasing
 
 Push a semantic-version tag matching `package.json` and `manifest.json` (for
-example, `0.1.2`). The GitHub Actions release workflow type-checks and builds
+example, `0.1.3`). The GitHub Actions release workflow type-checks and builds
 the tagged source, creates a provenance attestation for `main.js`, then
 publishes a GitHub release with `main.js` and `manifest.json`.

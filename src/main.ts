@@ -421,7 +421,7 @@ class FastDropboxSettingTab extends PluginSettingTab {
     return [
       {
         type: "group",
-        heading: "Fast Dropbox Sync",
+        heading: "Dropbox sync",
         items: [
           {
             name: "Dropbox app key",
@@ -607,7 +607,7 @@ class FastDropboxSettingTab extends PluginSettingTab {
     const { containerEl } = this;
     containerEl.empty();
     new Setting(containerEl)
-      .setName("Fast Dropbox Sync")
+      .setName("Sync settings")
       .setDesc("V1 syncs only when you press Sync now. Automatic sync is planned for a future version.")
       .setHeading();
 

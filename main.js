@@ -558,7 +558,7 @@ var FastDropboxSettingTab = class extends import_obsidian2.PluginSettingTab {
     return [
       {
         type: "group",
-        heading: "Fast Dropbox Sync",
+        heading: "Dropbox sync",
         items: [
           {
             name: "Dropbox app key",
@@ -721,7 +721,7 @@ var FastDropboxSettingTab = class extends import_obsidian2.PluginSettingTab {
   renderLegacy() {
     const { containerEl } = this;
     containerEl.empty();
-    new import_obsidian2.Setting(containerEl).setName("Fast Dropbox Sync").setDesc("V1 syncs only when you press Sync now. Automatic sync is planned for a future version.").setHeading();
+    new import_obsidian2.Setting(containerEl).setName("Sync settings").setDesc("V1 syncs only when you press Sync now. Automatic sync is planned for a future version.").setHeading();
     new import_obsidian2.Setting(containerEl).setName("Dropbox app key").setDesc("The App key from your Dropbox developer app.").addText(
       (text) => text.setPlaceholder("Enter your Dropbox app key").setValue(this.plugin.settings.appKey).onChange((value) => void this.saveLegacyControl("appKey", value))
     );

@@ -5,6 +5,8 @@ only when you press **Sync now**; automatic sync is intentionally not included.
 It keeps Dropbox's change cursor and transfers only files that changed after the
 first sync.
 
+Licensed under the [MIT License](./LICENSE).
+
 ## V1 behavior
 
 - **Sync now** is available in plugin settings, the status bar, and the command

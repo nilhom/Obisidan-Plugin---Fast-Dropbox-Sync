@@ -7,8 +7,10 @@ import {
   Setting,
   TAbstractFile,
   TFile,
+  TFolder,
   normalizePath,
 } from "obsidian";
+import type { SettingDefinitionItem } from "obsidian";
 import {
   createPkcePair,
   DropboxClient,
@@ -29,6 +31,7 @@ interface SyncedFileState {
 
 interface PluginSettings {
   appKey: string;
+  localFolder: string;
   remoteFolder: string;
   overwriteStrategy: OverwriteStrategy;
   accessToken: string;
@@ -40,6 +43,7 @@ interface PluginSettings {
 
 const DEFAULT_SETTINGS: PluginSettings = {
   appKey: "",
+  localFolder: "",
   remoteFolder: "",
   overwriteStrategy: "newest",
   accessToken: "",
@@ -49,22 +53,23 @@ const DEFAULT_SETTINGS: PluginSettings = {
   files: {},
 };
 
-const IGNORED_PREFIXES = [".obsidian/", ".trash/", ".git/"];
 const MAX_REFRESH_EARLY_MS = 60_000;
 
 export default class FastDropboxSyncPlugin extends Plugin {
   override settings = { ...DEFAULT_SETTINGS };
   private syncing = false;
   private statusBar?: HTMLElement;
+  private settingTab?: FastDropboxSettingTab;
 
   override async onload(): Promise<void> {
     await this.loadSettings();
-    this.addSettingTab(new FastDropboxSettingTab(this.app, this));
+    this.settingTab = new FastDropboxSettingTab(this.app, this);
+    this.addSettingTab(this.settingTab);
 
     this.statusBar = this.addStatusBarItem();
     this.statusBar.addClass("fast-dropbox-sync-status");
     this.statusBar.setText("Sync now");
-    this.statusBar.setAttribute("aria-label", "Sync this vault with Dropbox");
+    this.statusBar.setAttribute("aria-label", "Sync the selected vault folder with Dropbox");
     this.statusBar.addEventListener("click", () => void this.syncVault());
 
     this.addCommand({
@@ -94,6 +99,7 @@ export default class FastDropboxSyncPlugin extends Plugin {
     this.settings.cursor = "";
     this.settings.files = {};
     await this.saveSettings();
+    this.refreshSettingTab();
   }
 
   async disconnect(): Promise<void> {
@@ -103,10 +109,32 @@ export default class FastDropboxSyncPlugin extends Plugin {
     this.settings.cursor = "";
     this.settings.files = {};
     await this.saveSettings();
+    this.refreshSettingTab();
   }
 
   async syncVault(): Promise<void> {
     if (this.syncing) return;
+    let localFolder: string;
+    try {
+      localFolder = cleanLocalFolder(this.settings.localFolder);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      new Notice(message, 10000);
+      return;
+    }
+    if (!localFolder) {
+      new Notice("Choose a vault folder to sync in Fast Dropbox Sync settings.");
+      return;
+    }
+    if (isIgnored(localFolder, this.app.vault.configDir)) {
+      new Notice("The selected vault folder is excluded from sync.");
+      return;
+    }
+    const syncFolder = this.app.vault.getFolderByPath(localFolder);
+    if (!syncFolder) {
+      new Notice(`The selected vault folder “${localFolder}” no longer exists.`);
+      return;
+    }
     if (!this.settings.accessToken || !this.settings.refreshToken) {
       new Notice("Connect Dropbox in Fast Dropbox Sync settings before syncing.");
       return;
@@ -114,9 +142,10 @@ export default class FastDropboxSyncPlugin extends Plugin {
 
     this.syncing = true;
     this.setSyncStatus("Syncing…");
+    this.refreshSettingTab();
     try {
       const client = new DropboxClient(async () => this.getValidAccessToken());
-      await this.runSync(client);
+      await this.runSync(client, localFolder, syncFolder);
       this.setSyncStatus("Synced");
       new Notice("Dropbox sync complete.");
     } catch (error) {
@@ -126,6 +155,7 @@ export default class FastDropboxSyncPlugin extends Plugin {
       new Notice(`Dropbox sync failed: ${message}`, 10000);
     } finally {
       this.syncing = false;
+      this.refreshSettingTab();
     }
   }
 
@@ -133,13 +163,23 @@ export default class FastDropboxSyncPlugin extends Plugin {
     return this.syncing;
   }
 
-  private async runSync(client: DropboxClient): Promise<void> {
+  refreshSettingTab(): void {
+    this.settingTab?.refresh();
+  }
+
+  private async runSync(
+    client: DropboxClient,
+    localFolder: string,
+    syncFolder: TFolder,
+  ): Promise<void> {
     const remoteBase = cleanRemoteFolder(this.settings.remoteFolder);
+    const configDir = this.app.vault.configDir;
     await client.ensureFolder(remoteBase ? `/${remoteBase}` : "");
     const initialCursor = this.settings.cursor || undefined;
     const remoteFiles = new Map<string, DropboxEntry>();
     if (initialCursor) {
       for (const [key, state] of Object.entries(this.settings.files)) {
+        if (!isWithinFolder(key, localFolder)) continue;
         remoteFiles.set(key, {
           ".tag": "file",
           name: state.remotePath.split("/").pop() ?? "",
@@ -169,7 +209,13 @@ export default class FastDropboxSyncPlugin extends Plugin {
           continue;
         }
         const relative = relativeRemotePath(entry.path_display, remoteBase);
-        if (!relative || isIgnored(relative)) continue;
+        if (
+          !relative ||
+          !isWithinFolder(relative, localFolder) ||
+          isIgnored(relative, configDir)
+        ) {
+          continue;
+        }
         const key = pathKey(relative);
         if (entry[".tag"] === "deleted") {
           remoteFiles.delete(key);
@@ -185,9 +231,9 @@ export default class FastDropboxSyncPlugin extends Plugin {
     } while (response.has_more);
 
     const localFiles = new Map<string, TFile>();
-    for (const file of this.app.vault.getFiles()) {
+    for (const file of getFilesInFolder(syncFolder)) {
       const normalized = normalizePath(file.path);
-      if (isIgnored(normalized)) continue;
+      if (isIgnored(normalized, configDir)) continue;
       localFiles.set(pathKey(normalized), file);
     }
 
@@ -200,11 +246,19 @@ export default class FastDropboxSyncPlugin extends Plugin {
 
       const state = this.settings.files[key];
       if (!local && remote) {
-        await this.downloadRemoteFile(client, remote, remoteBase, key);
+        await this.downloadRemoteFile(client, remote, remoteBase, localFolder, key);
       } else if (local && !remote) {
         await this.uploadLocalFile(client, local, remoteBase, key);
       } else if (local && remote) {
-        await this.reconcileFile(client, local, remote, remoteBase, key, state);
+        await this.reconcileFile(
+          client,
+          local,
+          remote,
+          remoteBase,
+          localFolder,
+          key,
+          state,
+        );
       }
 
       processed++;
@@ -223,6 +277,7 @@ export default class FastDropboxSyncPlugin extends Plugin {
     local: TFile,
     remote: DropboxEntry,
     remoteBase: string,
+    localFolder: string,
     key: string,
     state?: SyncedFileState,
   ): Promise<void> {
@@ -241,6 +296,7 @@ export default class FastDropboxSyncPlugin extends Plugin {
         client,
         remote,
         remoteBase,
+        localFolder,
         key,
         local.path,
         local.stat.mtime,
@@ -259,6 +315,7 @@ export default class FastDropboxSyncPlugin extends Plugin {
         client,
         remote,
         remoteBase,
+        localFolder,
         key,
         local.path,
         local.stat.mtime,
@@ -283,6 +340,7 @@ export default class FastDropboxSyncPlugin extends Plugin {
     client: DropboxClient,
     remote: DropboxEntry,
     remoteBase: string,
+    localFolder: string,
     key: string,
     existingLocalPath?: string,
     expectedLocalMtime: number | null = null,
@@ -291,7 +349,13 @@ export default class FastDropboxSyncPlugin extends Plugin {
       throw new Error(`Dropbox returned incomplete metadata for “${remote.path_display}”.`);
     }
     const relative = relativeRemotePath(remote.path_display, remoteBase);
-    if (!relative || isIgnored(relative)) return;
+    if (
+      !relative ||
+      !isWithinFolder(relative, localFolder) ||
+      isIgnored(relative, this.app.vault.configDir)
+    ) {
+      return;
+    }
     const localPath = existingLocalPath ?? normalizePath(relative);
     const existing = this.app.vault.getAbstractFileByPath(localPath);
     if (existing && !(existing instanceof TFile)) {
@@ -353,13 +417,199 @@ class FastDropboxSettingTab extends PluginSettingTab {
     super(app, plugin);
   }
 
+  override getSettingDefinitions(): SettingDefinitionItem[] {
+    return [
+      {
+        type: "group",
+        heading: "Fast Dropbox Sync",
+        items: [
+          {
+            name: "Dropbox app key",
+            desc: "The App key from your Dropbox developer app.",
+            control: {
+              type: "text",
+              key: "appKey",
+              placeholder: "Enter your Dropbox app key",
+              defaultValue: "",
+            },
+          },
+          {
+            name: "Vault folder to sync",
+            desc: "Only this existing folder and its contents are inspected or synced.",
+            control: {
+              type: "folder",
+              key: "localFolder",
+              includeRoot: false,
+              defaultValue: "",
+              disabled: () => this.plugin.isSyncing(),
+              filter: (folder) => !isIgnored(folder.path, this.app.vault.configDir),
+              validate: (value) => {
+                let folder: string;
+                try {
+                  folder = cleanLocalFolder(value);
+                } catch (error) {
+                  return error instanceof Error ? error.message : String(error);
+                }
+                if (!folder) return "Choose a vault folder to sync.";
+                if (isIgnored(folder, this.app.vault.configDir)) {
+                  return "This folder is excluded from sync.";
+                }
+                if (!this.app.vault.getFolderByPath(folder)) {
+                  return "Choose an existing vault folder.";
+                }
+              },
+            },
+          },
+          {
+            name: "Dropbox connection",
+            render: (setting) => {
+              const connected = Boolean(this.plugin.settings.refreshToken);
+              setting.setDesc(
+                connected
+                  ? "Connected. Tokens are stored in this plugin's data; protect your Obsidian profile."
+                  : "Connect securely using Dropbox OAuth with PKCE. Choose App Folder access and enable the required file read/write scopes.",
+              );
+              setting.addButton((button) =>
+                button
+                  .setButtonText(connected ? "Reconnect" : "Connect")
+                  .setCta()
+                  .setDisabled(this.plugin.isSyncing())
+                  .onClick(() => {
+                    if (!this.plugin.settings.appKey) {
+                      new Notice("Enter the Dropbox app key first.");
+                      return;
+                    }
+                    void beginDropboxConnect(this.app, this.plugin);
+                  }),
+              );
+              setting.addButton((button) =>
+                button
+                  .setButtonText("Disconnect")
+                  .setDisabled(!connected || this.plugin.isSyncing())
+                  .onClick(async () => {
+                    try {
+                      await this.plugin.disconnect();
+                    } catch (error) {
+                      const message = error instanceof Error ? error.message : String(error);
+                      new Notice(`Could not save Dropbox settings: ${message}`, 10000);
+                    }
+                  }),
+              );
+            },
+          },
+          {
+            name: "Dropbox subfolder",
+            desc: "Path inside the Dropbox app folder. Leave blank to use its root.",
+            control: {
+              type: "text",
+              key: "remoteFolder",
+              placeholder: "/My Vault",
+              defaultValue: "",
+              disabled: () => this.plugin.isSyncing(),
+            },
+          },
+          {
+            name: "Overwrite behavior",
+            desc: "When both copies changed, the newer modification time wins. Ties use Dropbox's copy.",
+            control: {
+              type: "dropdown",
+              key: "overwriteStrategy",
+              options: { newest: "Newest version wins" },
+              defaultValue: "newest",
+              disabled: () => this.plugin.isSyncing(),
+            },
+          },
+          {
+            name: "Manual sync",
+            desc: "V1 syncs only when you press Sync now. Automatic sync is planned for a future version.",
+            render: (setting) => {
+              setting.addButton((button) =>
+                button
+                  .setButtonText(this.plugin.isSyncing() ? "Syncing…" : "Sync now")
+                  .setCta()
+                  .setDisabled(
+                    this.plugin.isSyncing() ||
+                      !this.plugin.settings.refreshToken ||
+                      !this.plugin.settings.localFolder,
+                  )
+                  .onClick(() => void this.plugin.syncVault()),
+              );
+            },
+          },
+        ],
+      },
+    ];
+  }
+
   override display(): void {
+    this.renderLegacy();
+  }
+
+  refresh(): void {
+    if (typeof this.update === "function") this.update();
+    else this.renderLegacy();
+  }
+
+  override async setControlValue(key: string, value: unknown): Promise<void> {
+    if (typeof value !== "string") {
+      throw new Error(`Invalid value for setting “${key}”.`);
+    }
+
+    switch (key) {
+      case "appKey": {
+        const appKey = value.trim();
+        if (appKey !== this.plugin.settings.appKey && this.plugin.settings.refreshToken) {
+          this.plugin.settings.accessToken = "";
+          this.plugin.settings.refreshToken = "";
+          this.plugin.settings.accessTokenExpiresAt = 0;
+          this.resetSyncState();
+        }
+        this.plugin.settings.appKey = appKey;
+        break;
+      }
+      case "localFolder": {
+        const localFolder = cleanLocalFolder(value);
+        if (localFolder !== this.plugin.settings.localFolder) this.resetSyncState();
+        this.plugin.settings.localFolder = localFolder;
+        break;
+      }
+      case "remoteFolder": {
+        const remoteFolder = value.trim();
+        if (remoteFolder !== this.plugin.settings.remoteFolder) this.resetSyncState();
+        this.plugin.settings.remoteFolder = remoteFolder;
+        break;
+      }
+      case "overwriteStrategy":
+        if (value !== "newest") throw new Error(`Unsupported overwrite behavior: ${value}`);
+        this.plugin.settings.overwriteStrategy = value;
+        break;
+      default:
+        throw new Error(`Unknown Fast Dropbox Sync setting: ${key}`);
+    }
+    await this.plugin.saveSettings();
+  }
+
+  private resetSyncState(): void {
+    this.plugin.settings.cursor = "";
+    this.plugin.settings.files = {};
+  }
+
+  private async saveLegacyControl(key: string, value: string): Promise<void> {
+    try {
+      await this.setControlValue(key, value);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      new Notice(`Could not save Fast Dropbox Sync settings: ${message}`, 10000);
+    }
+  }
+
+  private renderLegacy(): void {
     const { containerEl } = this;
     containerEl.empty();
-    containerEl.createEl("h2", { text: "Fast Dropbox Sync" });
-    containerEl.createEl("p", {
-      text: "V1 syncs only when you press Sync now. Automatic sync is planned for a future version.",
-    });
+    new Setting(containerEl)
+      .setName("Fast Dropbox Sync")
+      .setDesc("V1 syncs only when you press Sync now. Automatic sync is planned for a future version.")
+      .setHeading();
 
     new Setting(containerEl)
       .setName("Dropbox app key")
@@ -368,18 +618,18 @@ class FastDropboxSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("Enter your Dropbox app key")
           .setValue(this.plugin.settings.appKey)
-          .onChange(async (value) => {
-            const appKey = value.trim();
-            if (appKey !== this.plugin.settings.appKey && this.plugin.settings.refreshToken) {
-              this.plugin.settings.accessToken = "";
-              this.plugin.settings.refreshToken = "";
-              this.plugin.settings.accessTokenExpiresAt = 0;
-              this.plugin.settings.cursor = "";
-              this.plugin.settings.files = {};
-            }
-            this.plugin.settings.appKey = appKey;
-            await this.plugin.saveSettings();
-          }),
+          .onChange((value) => void this.saveLegacyControl("appKey", value)),
+      );
+
+    new Setting(containerEl)
+      .setName("Vault folder to sync")
+      .setDesc("Only this existing folder and its contents are inspected or synced.")
+      .addText((text) =>
+        text
+          .setPlaceholder("Notes")
+          .setValue(this.plugin.settings.localFolder)
+          .setDisabled(this.plugin.isSyncing())
+          .onChange((value) => void this.saveLegacyControl("localFolder", value)),
       );
 
     new Setting(containerEl)
@@ -393,6 +643,7 @@ class FastDropboxSettingTab extends PluginSettingTab {
         button
           .setButtonText(this.plugin.settings.refreshToken ? "Reconnect" : "Connect")
           .setCta()
+          .setDisabled(this.plugin.isSyncing())
           .onClick(() => {
             if (!this.plugin.settings.appKey) {
               new Notice("Enter the Dropbox app key first.");
@@ -404,11 +655,10 @@ class FastDropboxSettingTab extends PluginSettingTab {
       .addButton((button) =>
         button
           .setButtonText("Disconnect")
-          .setDisabled(!this.plugin.settings.refreshToken)
+          .setDisabled(!this.plugin.settings.refreshToken || this.plugin.isSyncing())
           .onClick(async () => {
             try {
               await this.plugin.disconnect();
-              this.display();
             } catch (error) {
               const message = error instanceof Error ? error.message : String(error);
               new Notice(`Could not save Dropbox settings: ${message}`, 10000);
@@ -423,12 +673,8 @@ class FastDropboxSettingTab extends PluginSettingTab {
         text
           .setPlaceholder("/My Vault")
           .setValue(this.plugin.settings.remoteFolder)
-          .onChange(async (value) => {
-            this.plugin.settings.remoteFolder = value.trim();
-            this.plugin.settings.cursor = "";
-            this.plugin.settings.files = {};
-            await this.plugin.saveSettings();
-          }),
+          .setDisabled(this.plugin.isSyncing())
+          .onChange((value) => void this.saveLegacyControl("remoteFolder", value)),
       );
 
     new Setting(containerEl)
@@ -438,25 +684,25 @@ class FastDropboxSettingTab extends PluginSettingTab {
         dropdown
           .addOption("newest", "Newest version wins")
           .setValue(this.plugin.settings.overwriteStrategy)
-          .onChange(async (value) => {
-            if (value === "newest") {
-              this.plugin.settings.overwriteStrategy = value;
-              await this.plugin.saveSettings();
-            }
-          }),
+          .setDisabled(this.plugin.isSyncing())
+          .onChange((value) => void this.saveLegacyControl("overwriteStrategy", value)),
       );
 
     new Setting(containerEl)
       .setName("Manual sync")
-      .setDesc("Compare this vault with Dropbox and transfer only changed files.")
+      .setDesc("Compare the selected folder with Dropbox and transfer only changed files.")
       .addButton((button) => {
         button
           .setButtonText(this.plugin.isSyncing() ? "Syncing…" : "Sync now")
           .setCta()
-          .setDisabled(this.plugin.isSyncing() || !this.plugin.settings.refreshToken)
+          .setDisabled(
+            this.plugin.isSyncing() ||
+              !this.plugin.settings.refreshToken ||
+              !this.plugin.settings.localFolder,
+          )
           .onClick(() => {
-            void this.plugin.syncVault().finally(() => this.display());
-            this.display();
+            void this.plugin.syncVault().finally(() => this.refresh());
+            this.refresh();
           });
       });
   }
@@ -583,13 +829,43 @@ function pathKey(path: string): string {
   return normalizePath(path).toLowerCase();
 }
 
-function isIgnored(path: string): boolean {
-  const normalized = normalizePath(path).replace(/^\/+/, "");
-  return (
-    !normalized ||
-    normalized.split("/").some((part) => part === "..") ||
-    IGNORED_PREFIXES.some((prefix) => normalized.toLowerCase().startsWith(prefix))
-  );
+function cleanLocalFolder(folder: string): string {
+  const cleaned = folder.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (cleaned.split("/").some((part) => part === "..")) {
+    throw new Error("Vault folder cannot contain parent-directory segments.");
+  }
+  return cleaned ? normalizePath(cleaned) : "";
+}
+
+function isWithinFolder(path: string, folder: string): boolean {
+  const normalizedPath = normalizePath(path).replace(/^\/+/, "").toLowerCase();
+  const normalizedFolder = cleanLocalFolder(folder).toLowerCase();
+  return normalizedPath.startsWith(`${normalizedFolder}/`);
+}
+
+function isIgnored(path: string, configDir: string): boolean {
+  const normalized = normalizePath(path).replace(/^\/+|\/+$/g, "");
+  if (!normalized || normalized.split("/").some((part) => part === "..")) return true;
+
+  const lowerPath = normalized.toLowerCase();
+  return [configDir, ".trash", ".git"].some((folder) => {
+    const root = cleanLocalFolder(folder).toLowerCase();
+    return root && (lowerPath === root || lowerPath.startsWith(`${root}/`));
+  });
+}
+
+function getFilesInFolder(folder: TFolder): TFile[] {
+  const files: TFile[] = [];
+  const pending = [folder];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current) continue;
+    for (const child of current.children) {
+      if (child instanceof TFile) files.push(child);
+      else if (child instanceof TFolder) pending.push(child);
+    }
+  }
+  return files;
 }
 
 async function ensureParentFolders(app: App, path: string): Promise<void> {

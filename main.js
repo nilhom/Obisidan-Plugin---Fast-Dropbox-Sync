@@ -247,6 +247,7 @@ function toBase64Url(bytes) {
 // src/main.ts
 var DEFAULT_SETTINGS = {
   appKey: "",
+  localFolder: "",
   remoteFolder: "",
   overwriteStrategy: "newest",
   accessToken: "",
@@ -255,7 +256,6 @@ var DEFAULT_SETTINGS = {
   cursor: "",
   files: {}
 };
-var IGNORED_PREFIXES = [".obsidian/", ".trash/", ".git/"];
 var MAX_REFRESH_EARLY_MS = 6e4;
 var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
   constructor() {
@@ -265,11 +265,12 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
   }
   async onload() {
     await this.loadSettings();
-    this.addSettingTab(new FastDropboxSettingTab(this.app, this));
+    this.settingTab = new FastDropboxSettingTab(this.app, this);
+    this.addSettingTab(this.settingTab);
     this.statusBar = this.addStatusBarItem();
     this.statusBar.addClass("fast-dropbox-sync-status");
     this.statusBar.setText("Sync now");
-    this.statusBar.setAttribute("aria-label", "Sync this vault with Dropbox");
+    this.statusBar.setAttribute("aria-label", "Sync the selected vault folder with Dropbox");
     this.statusBar.addEventListener("click", () => void this.syncVault());
     this.addCommand({
       id: "sync-now",
@@ -295,6 +296,7 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
     this.settings.cursor = "";
     this.settings.files = {};
     await this.saveSettings();
+    this.refreshSettingTab();
   }
   async disconnect() {
     this.settings.accessToken = "";
@@ -303,18 +305,41 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
     this.settings.cursor = "";
     this.settings.files = {};
     await this.saveSettings();
+    this.refreshSettingTab();
   }
   async syncVault() {
     if (this.syncing) return;
+    let localFolder;
+    try {
+      localFolder = cleanLocalFolder(this.settings.localFolder);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      new import_obsidian2.Notice(message, 1e4);
+      return;
+    }
+    if (!localFolder) {
+      new import_obsidian2.Notice("Choose a vault folder to sync in Fast Dropbox Sync settings.");
+      return;
+    }
+    if (isIgnored(localFolder, this.app.vault.configDir)) {
+      new import_obsidian2.Notice("The selected vault folder is excluded from sync.");
+      return;
+    }
+    const syncFolder = this.app.vault.getFolderByPath(localFolder);
+    if (!syncFolder) {
+      new import_obsidian2.Notice(`The selected vault folder \u201C${localFolder}\u201D no longer exists.`);
+      return;
+    }
     if (!this.settings.accessToken || !this.settings.refreshToken) {
       new import_obsidian2.Notice("Connect Dropbox in Fast Dropbox Sync settings before syncing.");
       return;
     }
     this.syncing = true;
     this.setSyncStatus("Syncing\u2026");
+    this.refreshSettingTab();
     try {
       const client = new DropboxClient(async () => this.getValidAccessToken());
-      await this.runSync(client);
+      await this.runSync(client, localFolder, syncFolder);
       this.setSyncStatus("Synced");
       new import_obsidian2.Notice("Dropbox sync complete.");
     } catch (error) {
@@ -324,18 +349,24 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
       new import_obsidian2.Notice(`Dropbox sync failed: ${message}`, 1e4);
     } finally {
       this.syncing = false;
+      this.refreshSettingTab();
     }
   }
   isSyncing() {
     return this.syncing;
   }
-  async runSync(client) {
+  refreshSettingTab() {
+    this.settingTab?.refresh();
+  }
+  async runSync(client, localFolder, syncFolder) {
     const remoteBase = cleanRemoteFolder(this.settings.remoteFolder);
+    const configDir = this.app.vault.configDir;
     await client.ensureFolder(remoteBase ? `/${remoteBase}` : "");
     const initialCursor = this.settings.cursor || void 0;
     const remoteFiles = /* @__PURE__ */ new Map();
     if (initialCursor) {
       for (const [key, state] of Object.entries(this.settings.files)) {
+        if (!isWithinFolder(key, localFolder)) continue;
         remoteFiles.set(key, {
           ".tag": "file",
           name: state.remotePath.split("/").pop() ?? "",
@@ -364,7 +395,9 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
           continue;
         }
         const relative = relativeRemotePath(entry.path_display, remoteBase);
-        if (!relative || isIgnored(relative)) continue;
+        if (!relative || !isWithinFolder(relative, localFolder) || isIgnored(relative, configDir)) {
+          continue;
+        }
         const key = pathKey(relative);
         if (entry[".tag"] === "deleted") {
           remoteFiles.delete(key);
@@ -379,9 +412,9 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
       }
     } while (response.has_more);
     const localFiles = /* @__PURE__ */ new Map();
-    for (const file of this.app.vault.getFiles()) {
+    for (const file of getFilesInFolder(syncFolder)) {
       const normalized = (0, import_obsidian2.normalizePath)(file.path);
-      if (isIgnored(normalized)) continue;
+      if (isIgnored(normalized, configDir)) continue;
       localFiles.set(pathKey(normalized), file);
     }
     const keys = /* @__PURE__ */ new Set([...localFiles.keys(), ...remoteFiles.keys()]);
@@ -392,11 +425,19 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
       if (!local && !remote) continue;
       const state = this.settings.files[key];
       if (!local && remote) {
-        await this.downloadRemoteFile(client, remote, remoteBase, key);
+        await this.downloadRemoteFile(client, remote, remoteBase, localFolder, key);
       } else if (local && !remote) {
         await this.uploadLocalFile(client, local, remoteBase, key);
       } else if (local && remote) {
-        await this.reconcileFile(client, local, remote, remoteBase, key, state);
+        await this.reconcileFile(
+          client,
+          local,
+          remote,
+          remoteBase,
+          localFolder,
+          key,
+          state
+        );
       }
       processed++;
       if (processed % 10 === 0) {
@@ -407,7 +448,7 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
     this.settings.cursor = latestCursor;
     await this.saveSettings();
   }
-  async reconcileFile(client, local, remote, remoteBase, key, state) {
+  async reconcileFile(client, local, remote, remoteBase, localFolder, key, state) {
     if (!remote.rev || !remote.client_modified) {
       throw new Error(`Dropbox returned incomplete metadata for \u201C${remote.path_display}\u201D.`);
     }
@@ -423,6 +464,7 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
         client,
         remote,
         remoteBase,
+        localFolder,
         key,
         local.path,
         local.stat.mtime
@@ -440,6 +482,7 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
         client,
         remote,
         remoteBase,
+        localFolder,
         key,
         local.path,
         local.stat.mtime
@@ -453,12 +496,14 @@ var FastDropboxSyncPlugin = class extends import_obsidian2.Plugin {
     const metadata = await client.upload(remotePath, data, local.stat.mtime);
     this.settings.files[key] = stateFromDropbox(metadata, local.stat.mtime, local.path);
   }
-  async downloadRemoteFile(client, remote, remoteBase, key, existingLocalPath, expectedLocalMtime = null) {
+  async downloadRemoteFile(client, remote, remoteBase, localFolder, key, existingLocalPath, expectedLocalMtime = null) {
     if (!remote.rev || !remote.client_modified) {
       throw new Error(`Dropbox returned incomplete metadata for \u201C${remote.path_display}\u201D.`);
     }
     const relative = relativeRemotePath(remote.path_display, remoteBase);
-    if (!relative || isIgnored(relative)) return;
+    if (!relative || !isWithinFolder(relative, localFolder) || isIgnored(relative, this.app.vault.configDir)) {
+      return;
+    }
     const localPath = existingLocalPath ?? (0, import_obsidian2.normalizePath)(relative);
     const existing = this.app.vault.getAbstractFileByPath(localPath);
     if (existing && !(existing instanceof import_obsidian2.TFile)) {
@@ -509,31 +554,184 @@ var FastDropboxSettingTab = class extends import_obsidian2.PluginSettingTab {
     super(app, plugin);
     this.plugin = plugin;
   }
+  getSettingDefinitions() {
+    return [
+      {
+        type: "group",
+        heading: "Fast Dropbox Sync",
+        items: [
+          {
+            name: "Dropbox app key",
+            desc: "The App key from your Dropbox developer app.",
+            control: {
+              type: "text",
+              key: "appKey",
+              placeholder: "Enter your Dropbox app key",
+              defaultValue: ""
+            }
+          },
+          {
+            name: "Vault folder to sync",
+            desc: "Only this existing folder and its contents are inspected or synced.",
+            control: {
+              type: "folder",
+              key: "localFolder",
+              includeRoot: false,
+              defaultValue: "",
+              disabled: () => this.plugin.isSyncing(),
+              filter: (folder) => !isIgnored(folder.path, this.app.vault.configDir),
+              validate: (value) => {
+                let folder;
+                try {
+                  folder = cleanLocalFolder(value);
+                } catch (error) {
+                  return error instanceof Error ? error.message : String(error);
+                }
+                if (!folder) return "Choose a vault folder to sync.";
+                if (isIgnored(folder, this.app.vault.configDir)) {
+                  return "This folder is excluded from sync.";
+                }
+                if (!this.app.vault.getFolderByPath(folder)) {
+                  return "Choose an existing vault folder.";
+                }
+              }
+            }
+          },
+          {
+            name: "Dropbox connection",
+            render: (setting) => {
+              const connected = Boolean(this.plugin.settings.refreshToken);
+              setting.setDesc(
+                connected ? "Connected. Tokens are stored in this plugin's data; protect your Obsidian profile." : "Connect securely using Dropbox OAuth with PKCE. Choose App Folder access and enable the required file read/write scopes."
+              );
+              setting.addButton(
+                (button) => button.setButtonText(connected ? "Reconnect" : "Connect").setCta().setDisabled(this.plugin.isSyncing()).onClick(() => {
+                  if (!this.plugin.settings.appKey) {
+                    new import_obsidian2.Notice("Enter the Dropbox app key first.");
+                    return;
+                  }
+                  void beginDropboxConnect(this.app, this.plugin);
+                })
+              );
+              setting.addButton(
+                (button) => button.setButtonText("Disconnect").setDisabled(!connected || this.plugin.isSyncing()).onClick(async () => {
+                  try {
+                    await this.plugin.disconnect();
+                  } catch (error) {
+                    const message = error instanceof Error ? error.message : String(error);
+                    new import_obsidian2.Notice(`Could not save Dropbox settings: ${message}`, 1e4);
+                  }
+                })
+              );
+            }
+          },
+          {
+            name: "Dropbox subfolder",
+            desc: "Path inside the Dropbox app folder. Leave blank to use its root.",
+            control: {
+              type: "text",
+              key: "remoteFolder",
+              placeholder: "/My Vault",
+              defaultValue: "",
+              disabled: () => this.plugin.isSyncing()
+            }
+          },
+          {
+            name: "Overwrite behavior",
+            desc: "When both copies changed, the newer modification time wins. Ties use Dropbox's copy.",
+            control: {
+              type: "dropdown",
+              key: "overwriteStrategy",
+              options: { newest: "Newest version wins" },
+              defaultValue: "newest",
+              disabled: () => this.plugin.isSyncing()
+            }
+          },
+          {
+            name: "Manual sync",
+            desc: "V1 syncs only when you press Sync now. Automatic sync is planned for a future version.",
+            render: (setting) => {
+              setting.addButton(
+                (button) => button.setButtonText(this.plugin.isSyncing() ? "Syncing\u2026" : "Sync now").setCta().setDisabled(
+                  this.plugin.isSyncing() || !this.plugin.settings.refreshToken || !this.plugin.settings.localFolder
+                ).onClick(() => void this.plugin.syncVault())
+              );
+            }
+          }
+        ]
+      }
+    ];
+  }
   display() {
-    const { containerEl } = this;
-    containerEl.empty();
-    containerEl.createEl("h2", { text: "Fast Dropbox Sync" });
-    containerEl.createEl("p", {
-      text: "V1 syncs only when you press Sync now. Automatic sync is planned for a future version."
-    });
-    new import_obsidian2.Setting(containerEl).setName("Dropbox app key").setDesc("The App key from your Dropbox developer app.").addText(
-      (text) => text.setPlaceholder("Enter your Dropbox app key").setValue(this.plugin.settings.appKey).onChange(async (value) => {
+    this.renderLegacy();
+  }
+  refresh() {
+    if (typeof this.update === "function") this.update();
+    else this.renderLegacy();
+  }
+  async setControlValue(key, value) {
+    if (typeof value !== "string") {
+      throw new Error(`Invalid value for setting \u201C${key}\u201D.`);
+    }
+    switch (key) {
+      case "appKey": {
         const appKey = value.trim();
         if (appKey !== this.plugin.settings.appKey && this.plugin.settings.refreshToken) {
           this.plugin.settings.accessToken = "";
           this.plugin.settings.refreshToken = "";
           this.plugin.settings.accessTokenExpiresAt = 0;
-          this.plugin.settings.cursor = "";
-          this.plugin.settings.files = {};
+          this.resetSyncState();
         }
         this.plugin.settings.appKey = appKey;
-        await this.plugin.saveSettings();
-      })
+        break;
+      }
+      case "localFolder": {
+        const localFolder = cleanLocalFolder(value);
+        if (localFolder !== this.plugin.settings.localFolder) this.resetSyncState();
+        this.plugin.settings.localFolder = localFolder;
+        break;
+      }
+      case "remoteFolder": {
+        const remoteFolder = value.trim();
+        if (remoteFolder !== this.plugin.settings.remoteFolder) this.resetSyncState();
+        this.plugin.settings.remoteFolder = remoteFolder;
+        break;
+      }
+      case "overwriteStrategy":
+        if (value !== "newest") throw new Error(`Unsupported overwrite behavior: ${value}`);
+        this.plugin.settings.overwriteStrategy = value;
+        break;
+      default:
+        throw new Error(`Unknown Fast Dropbox Sync setting: ${key}`);
+    }
+    await this.plugin.saveSettings();
+  }
+  resetSyncState() {
+    this.plugin.settings.cursor = "";
+    this.plugin.settings.files = {};
+  }
+  async saveLegacyControl(key, value) {
+    try {
+      await this.setControlValue(key, value);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      new import_obsidian2.Notice(`Could not save Fast Dropbox Sync settings: ${message}`, 1e4);
+    }
+  }
+  renderLegacy() {
+    const { containerEl } = this;
+    containerEl.empty();
+    new import_obsidian2.Setting(containerEl).setName("Fast Dropbox Sync").setDesc("V1 syncs only when you press Sync now. Automatic sync is planned for a future version.").setHeading();
+    new import_obsidian2.Setting(containerEl).setName("Dropbox app key").setDesc("The App key from your Dropbox developer app.").addText(
+      (text) => text.setPlaceholder("Enter your Dropbox app key").setValue(this.plugin.settings.appKey).onChange((value) => void this.saveLegacyControl("appKey", value))
+    );
+    new import_obsidian2.Setting(containerEl).setName("Vault folder to sync").setDesc("Only this existing folder and its contents are inspected or synced.").addText(
+      (text) => text.setPlaceholder("Notes").setValue(this.plugin.settings.localFolder).setDisabled(this.plugin.isSyncing()).onChange((value) => void this.saveLegacyControl("localFolder", value))
     );
     new import_obsidian2.Setting(containerEl).setName("Dropbox connection").setDesc(
       this.plugin.settings.refreshToken ? "Connected. Tokens are stored in this plugin's data; protect your Obsidian profile." : "Connect securely using Dropbox OAuth with PKCE. Choose App Folder access and enable the required file read/write scopes."
     ).addButton(
-      (button) => button.setButtonText(this.plugin.settings.refreshToken ? "Reconnect" : "Connect").setCta().onClick(() => {
+      (button) => button.setButtonText(this.plugin.settings.refreshToken ? "Reconnect" : "Connect").setCta().setDisabled(this.plugin.isSyncing()).onClick(() => {
         if (!this.plugin.settings.appKey) {
           new import_obsidian2.Notice("Enter the Dropbox app key first.");
           return;
@@ -541,10 +739,9 @@ var FastDropboxSettingTab = class extends import_obsidian2.PluginSettingTab {
         void beginDropboxConnect(this.app, this.plugin);
       })
     ).addButton(
-      (button) => button.setButtonText("Disconnect").setDisabled(!this.plugin.settings.refreshToken).onClick(async () => {
+      (button) => button.setButtonText("Disconnect").setDisabled(!this.plugin.settings.refreshToken || this.plugin.isSyncing()).onClick(async () => {
         try {
           await this.plugin.disconnect();
-          this.display();
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error);
           new import_obsidian2.Notice(`Could not save Dropbox settings: ${message}`, 1e4);
@@ -552,25 +749,17 @@ var FastDropboxSettingTab = class extends import_obsidian2.PluginSettingTab {
       })
     );
     new import_obsidian2.Setting(containerEl).setName("Dropbox subfolder").setDesc("Path inside the Dropbox app folder. Leave blank to use its root.").addText(
-      (text) => text.setPlaceholder("/My Vault").setValue(this.plugin.settings.remoteFolder).onChange(async (value) => {
-        this.plugin.settings.remoteFolder = value.trim();
-        this.plugin.settings.cursor = "";
-        this.plugin.settings.files = {};
-        await this.plugin.saveSettings();
-      })
+      (text) => text.setPlaceholder("/My Vault").setValue(this.plugin.settings.remoteFolder).setDisabled(this.plugin.isSyncing()).onChange((value) => void this.saveLegacyControl("remoteFolder", value))
     );
     new import_obsidian2.Setting(containerEl).setName("Overwrite behavior").setDesc("When both copies changed, the newer modification time wins. Ties use Dropbox's copy.").addDropdown(
-      (dropdown) => dropdown.addOption("newest", "Newest version wins").setValue(this.plugin.settings.overwriteStrategy).onChange(async (value) => {
-        if (value === "newest") {
-          this.plugin.settings.overwriteStrategy = value;
-          await this.plugin.saveSettings();
-        }
-      })
+      (dropdown) => dropdown.addOption("newest", "Newest version wins").setValue(this.plugin.settings.overwriteStrategy).setDisabled(this.plugin.isSyncing()).onChange((value) => void this.saveLegacyControl("overwriteStrategy", value))
     );
-    new import_obsidian2.Setting(containerEl).setName("Manual sync").setDesc("Compare this vault with Dropbox and transfer only changed files.").addButton((button) => {
-      button.setButtonText(this.plugin.isSyncing() ? "Syncing\u2026" : "Sync now").setCta().setDisabled(this.plugin.isSyncing() || !this.plugin.settings.refreshToken).onClick(() => {
-        void this.plugin.syncVault().finally(() => this.display());
-        this.display();
+    new import_obsidian2.Setting(containerEl).setName("Manual sync").setDesc("Compare the selected folder with Dropbox and transfer only changed files.").addButton((button) => {
+      button.setButtonText(this.plugin.isSyncing() ? "Syncing\u2026" : "Sync now").setCta().setDisabled(
+        this.plugin.isSyncing() || !this.plugin.settings.refreshToken || !this.plugin.settings.localFolder
+      ).onClick(() => {
+        void this.plugin.syncVault().finally(() => this.refresh());
+        this.refresh();
       });
     });
   }
@@ -670,9 +859,39 @@ function relativeRemotePath(remotePath, remoteBase) {
 function pathKey(path) {
   return (0, import_obsidian2.normalizePath)(path).toLowerCase();
 }
-function isIgnored(path) {
-  const normalized = (0, import_obsidian2.normalizePath)(path).replace(/^\/+/, "");
-  return !normalized || normalized.split("/").some((part) => part === "..") || IGNORED_PREFIXES.some((prefix) => normalized.toLowerCase().startsWith(prefix));
+function cleanLocalFolder(folder) {
+  const cleaned = folder.trim().replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+  if (cleaned.split("/").some((part) => part === "..")) {
+    throw new Error("Vault folder cannot contain parent-directory segments.");
+  }
+  return cleaned ? (0, import_obsidian2.normalizePath)(cleaned) : "";
+}
+function isWithinFolder(path, folder) {
+  const normalizedPath = (0, import_obsidian2.normalizePath)(path).replace(/^\/+/, "").toLowerCase();
+  const normalizedFolder = cleanLocalFolder(folder).toLowerCase();
+  return normalizedPath.startsWith(`${normalizedFolder}/`);
+}
+function isIgnored(path, configDir) {
+  const normalized = (0, import_obsidian2.normalizePath)(path).replace(/^\/+|\/+$/g, "");
+  if (!normalized || normalized.split("/").some((part) => part === "..")) return true;
+  const lowerPath = normalized.toLowerCase();
+  return [configDir, ".trash", ".git"].some((folder) => {
+    const root = cleanLocalFolder(folder).toLowerCase();
+    return root && (lowerPath === root || lowerPath.startsWith(`${root}/`));
+  });
+}
+function getFilesInFolder(folder) {
+  const files = [];
+  const pending = [folder];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (!current) continue;
+    for (const child of current.children) {
+      if (child instanceof import_obsidian2.TFile) files.push(child);
+      else if (child instanceof import_obsidian2.TFolder) pending.push(child);
+    }
+  }
+  return files;
 }
 async function ensureParentFolders(app, path) {
   const segments = (0, import_obsidian2.normalizePath)(path).split("/");

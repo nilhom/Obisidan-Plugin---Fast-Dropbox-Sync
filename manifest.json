@@ -1,0 +1,9 @@
+{
+  "id": "fast-dropbox-sync",
+  "name": "Fast Dropbox Sync",
+  "version": "0.1.1",
+  "minAppVersion": "1.5.0",
+  "description": "Manually sync this vault with Dropbox. Automatic sync is not included in v1.",
+  "author": "Fast Dropbox Sync",
+  "isDesktopOnly": false
+}

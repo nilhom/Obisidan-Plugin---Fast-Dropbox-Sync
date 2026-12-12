@@ -74,6 +74,6 @@ credentials are stored by Obsidian in this plugin's data file.
 ## Releasing
 
 Push a semantic-version tag matching `package.json` and `manifest.json` (for
-example, `0.1.3`). The GitHub Actions release workflow type-checks and builds
+example, `0.1.4`). The GitHub Actions release workflow type-checks and builds
 the tagged source, creates a provenance attestation for `main.js`, then
 publishes a GitHub release with `main.js` and `manifest.json`.

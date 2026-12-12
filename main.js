@@ -662,12 +662,8 @@ var FastDropboxSettingTab = class extends import_obsidian2.PluginSettingTab {
       }
     ];
   }
-  display() {
-    this.renderLegacy();
-  }
   refresh() {
-    if (typeof this.update === "function") this.update();
-    else this.renderLegacy();
+    this.update();
   }
   async setControlValue(key, value) {
     if (typeof value !== "string") {
@@ -709,59 +705,6 @@ var FastDropboxSettingTab = class extends import_obsidian2.PluginSettingTab {
   resetSyncState() {
     this.plugin.settings.cursor = "";
     this.plugin.settings.files = {};
-  }
-  async saveLegacyControl(key, value) {
-    try {
-      await this.setControlValue(key, value);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      new import_obsidian2.Notice(`Could not save Fast Dropbox Sync settings: ${message}`, 1e4);
-    }
-  }
-  renderLegacy() {
-    const { containerEl } = this;
-    containerEl.empty();
-    new import_obsidian2.Setting(containerEl).setName("Sync settings").setDesc("V1 syncs only when you press Sync now. Automatic sync is planned for a future version.").setHeading();
-    new import_obsidian2.Setting(containerEl).setName("Dropbox app key").setDesc("The App key from your Dropbox developer app.").addText(
-      (text) => text.setPlaceholder("Enter your Dropbox app key").setValue(this.plugin.settings.appKey).onChange((value) => void this.saveLegacyControl("appKey", value))
-    );
-    new import_obsidian2.Setting(containerEl).setName("Vault folder to sync").setDesc("Only this existing folder and its contents are inspected or synced.").addText(
-      (text) => text.setPlaceholder("Notes").setValue(this.plugin.settings.localFolder).setDisabled(this.plugin.isSyncing()).onChange((value) => void this.saveLegacyControl("localFolder", value))
-    );
-    new import_obsidian2.Setting(containerEl).setName("Dropbox connection").setDesc(
-      this.plugin.settings.refreshToken ? "Connected. Tokens are stored in this plugin's data; protect your Obsidian profile." : "Connect securely using Dropbox OAuth with PKCE. Choose App Folder access and enable the required file read/write scopes."
-    ).addButton(
-      (button) => button.setButtonText(this.plugin.settings.refreshToken ? "Reconnect" : "Connect").setCta().setDisabled(this.plugin.isSyncing()).onClick(() => {
-        if (!this.plugin.settings.appKey) {
-          new import_obsidian2.Notice("Enter the Dropbox app key first.");
-          return;
-        }
-        void beginDropboxConnect(this.app, this.plugin);
-      })
-    ).addButton(
-      (button) => button.setButtonText("Disconnect").setDisabled(!this.plugin.settings.refreshToken || this.plugin.isSyncing()).onClick(async () => {
-        try {
-          await this.plugin.disconnect();
-        } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          new import_obsidian2.Notice(`Could not save Dropbox settings: ${message}`, 1e4);
-        }
-      })
-    );
-    new import_obsidian2.Setting(containerEl).setName("Dropbox subfolder").setDesc("Path inside the Dropbox app folder. Leave blank to use its root.").addText(
-      (text) => text.setPlaceholder("/My Vault").setValue(this.plugin.settings.remoteFolder).setDisabled(this.plugin.isSyncing()).onChange((value) => void this.saveLegacyControl("remoteFolder", value))
-    );
-    new import_obsidian2.Setting(containerEl).setName("Overwrite behavior").setDesc("When both copies changed, the newer modification time wins. Ties use Dropbox's copy.").addDropdown(
-      (dropdown) => dropdown.addOption("newest", "Newest version wins").setValue(this.plugin.settings.overwriteStrategy).setDisabled(this.plugin.isSyncing()).onChange((value) => void this.saveLegacyControl("overwriteStrategy", value))
-    );
-    new import_obsidian2.Setting(containerEl).setName("Manual sync").setDesc("Compare the selected folder with Dropbox and transfer only changed files.").addButton((button) => {
-      button.setButtonText(this.plugin.isSyncing() ? "Syncing\u2026" : "Sync now").setCta().setDisabled(
-        this.plugin.isSyncing() || !this.plugin.settings.refreshToken || !this.plugin.settings.localFolder
-      ).onClick(() => {
-        void this.plugin.syncVault().finally(() => this.refresh());
-        this.refresh();
-      });
-    });
   }
 };
 var DropboxCodeModal = class extends import_obsidian2.Modal {
